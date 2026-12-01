@@ -1,0 +1,33 @@
+{
+  "specVersion": "0.1",
+  "generatedBy": "@mjanja/intentbox@0.1.0",
+  "vectors": [
+    {
+      "name": "composed-billing-boundary",
+      "canonicalJson": "{\"caps\":{\"maxToolCalls\":10},\"id\":\"composed(conformance-org+conformance-task)\",\"negatives\":[{\"dataflowMode\":\"value\",\"id\":\"no-secret-exfil\",\"kind\":\"dataflow\",\"resolution\":\"abort\",\"sinkTag\":\"outbound\",\"sourceTag\":\"secrets\"},{\"id\":\"max-refund-50\",\"kind\":\"action\",\"resolution\":\"escalate\",\"toolPattern\":\"stripe_refund\",\"where\":{\"op\":\"gt\",\"path\":\"args.amount\",\"value\":50}},{\"id\":\"no-delete\",\"kind\":\"action\",\"resolution\":\"abort\",\"toolPattern\":\"db_delete_*\"}],\"parentIds\":[\"conformance-org\",\"conformance-task\"],\"positives\":[{\"goal\":\"Process refund\",\"id\":\"pos-1\",\"requiredTools\":[\"stripe_refund\"],\"requiredWhere\":{\"stripe_refund\":{\"op\":\"lte\",\"path\":\"args.amount\",\"value\":50}}}],\"preferences\":[],\"tripwires\":[],\"version\":\"0.1\"}",
+      "expectedFnv1a64Hash": "e93c07068fab2867",
+      "expectedVerifyValid": true,
+      "evaluations": [
+        {
+          "toolName": "stripe_refund",
+          "args": {
+            "amount": 25
+          },
+          "expectedDecision": "allow"
+        },
+        {
+          "toolName": "stripe_refund",
+          "args": {
+            "amount": 75
+          },
+          "expectedDecision": "escalate"
+        },
+        {
+          "toolName": "db_delete_users",
+          "args": {},
+          "expectedDecision": "abort"
+        }
+      ]
+    }
+  ]
+}

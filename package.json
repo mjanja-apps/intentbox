@@ -1,0 +1,180 @@
+{
+  "name": "@mjanja/intentbox",
+  "version": "0.1.0",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mjanja-apps/intentbox.git"
+  },
+  "homepage": "https://github.com/mjanja-apps/intentbox#readme",
+  "bugs": {
+    "url": "https://github.com/mjanja-apps/intentbox/issues"
+  },
+  "description": "An Intent Algebra library for AI agents — composable negative intents, monotonic delegation, static verification, dual-layer taint tracking, and MCP/AI-SDK enforcement.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "intentbox": "./dist/cli/index.js"
+  },
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./runtime": {
+      "import": {
+        "types": "./dist/runtime/index.d.ts",
+        "default": "./dist/runtime/index.js"
+      },
+      "require": {
+        "types": "./dist/runtime/index.d.cts",
+        "default": "./dist/runtime/index.cjs"
+      }
+    },
+    "./verify": {
+      "import": {
+        "types": "./dist/verify/index.d.ts",
+        "default": "./dist/verify/index.js"
+      },
+      "require": {
+        "types": "./dist/verify/index.d.cts",
+        "default": "./dist/verify/index.cjs"
+      }
+    },
+    "./ast": {
+      "import": {
+        "types": "./dist/ast/index.d.ts",
+        "default": "./dist/ast/index.js"
+      },
+      "require": {
+        "types": "./dist/ast/index.d.cts",
+        "default": "./dist/ast/index.cjs"
+      }
+    },
+    "./semantic": {
+      "import": {
+        "types": "./dist/semantic/index.d.ts",
+        "default": "./dist/semantic/index.js"
+      },
+      "require": {
+        "types": "./dist/semantic/index.d.cts",
+        "default": "./dist/semantic/index.cjs"
+      }
+    },
+    "./otel": {
+      "import": {
+        "types": "./dist/otel/index.d.ts",
+        "default": "./dist/otel/index.js"
+      },
+      "require": {
+        "types": "./dist/otel/index.d.cts",
+        "default": "./dist/otel/index.cjs"
+      }
+    },
+    "./mcp": {
+      "import": {
+        "types": "./dist/mcp/index.d.ts",
+        "default": "./dist/mcp/index.js"
+      },
+      "require": {
+        "types": "./dist/mcp/index.d.cts",
+        "default": "./dist/mcp/index.cjs"
+      }
+    },
+    "./ai-sdk": {
+      "import": {
+        "types": "./dist/ai-sdk/index.d.ts",
+        "default": "./dist/ai-sdk/index.js"
+      },
+      "require": {
+        "types": "./dist/ai-sdk/index.d.cts",
+        "default": "./dist/ai-sdk/index.cjs"
+      }
+    },
+    "./testing": {
+      "import": {
+        "types": "./dist/testing/index.d.ts",
+        "default": "./dist/testing/index.js"
+      },
+      "require": {
+        "types": "./dist/testing/index.d.cts",
+        "default": "./dist/testing/index.cjs"
+      }
+    },
+    "./schema": "./schema/intentbox-ast.schema.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "schema",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "ai",
+    "agents",
+    "intent-algebra",
+    "negative-intents",
+    "guardrails",
+    "mcp",
+    "vercel-ai-sdk",
+    "taint-tracking",
+    "opentelemetry",
+    "llm",
+    "capabilities",
+    "security"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck && npm run test && npm run build",
+    "prepublishOnly": "npm run check"
+  },
+  "dependencies": {},
+  "peerDependencies": {
+    "@modelcontextprotocol/client": ">=1.0.0",
+    "@modelcontextprotocol/sdk": ">=1.0.0",
+    "@modelcontextprotocol/server": ">=1.0.0",
+    "ai": ">=4.0.0",
+    "vitest": ">=2.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@modelcontextprotocol/client": {
+      "optional": true
+    },
+    "@modelcontextprotocol/sdk": {
+      "optional": true
+    },
+    "@modelcontextprotocol/server": {
+      "optional": true
+    },
+    "ai": {
+      "optional": true
+    },
+    "vitest": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "tsup": "^8.4.0",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.7"
+  }
+}
