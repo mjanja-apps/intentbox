@@ -177,6 +177,7 @@ export class IntentGate {
   private callCount = 0;
   private costUsd = 0;
   private sealedConflict: IntentConflict | null = null;
+  private evalMutex: Promise<void> = Promise.resolve();
 
   constructor(box: AnyIntentBox, options: IntentSessionOptions = {}) {
     this.activeBox = box;
@@ -322,38 +323,168 @@ export class IntentGate {
     return this.commitAllow(precheck.ctx, precheck.newlyFiredTripwires, precheck.timestamp);
   }
 
+  private enqueueEval<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.evalMutex.then(task, task);
+    this.evalMutex = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
   /**
-   * Full 5-stage async evaluation: runs deterministic gates first (zero LLM cost on block),
-   * then lazily invokes `semanticEvaluator` ONLY if `kind: "semantic"` rules target the call.
+   * Full 5-stage async evaluation serialized per session so concurrent `Promise.all`
+   * tool batches cannot race past `maxToolCalls`, sequence NFAs, or rebound counters
+   * while awaiting an async `SemanticEvaluator`.
    */
-  public async evaluateAsync(
+  public evaluateAsync(
     invocation: ProposedToolInvocation,
   ): Promise<GateEvaluationResult> {
-    const precheck = this.evaluateDeterministicWithoutCommit(invocation);
-    if (precheck.kind !== "pass") {
-      return precheck.result;
-    }
+    return this.enqueueEval(async () => {
+      const precheck = this.evaluateDeterministicWithoutCommit(invocation);
+      if (precheck.kind !== "pass") {
+        return precheck.result;
+      }
 
-    const { ctx, newlyFiredTripwires, timestamp } = precheck;
-    if (this.semanticEvaluator !== undefined) {
-      const semanticCandidates = this.activeBox.ast.negatives.filter(
-        (neg) =>
+      const { ctx, newlyFiredTripwires, timestamp } = precheck;
+      if (this.semanticEvaluator !== undefined) {
+        const semanticCandidates = this.activeBox.ast.negatives.filter(
+          (neg) =>
+            !this.whitelistedRules.has(neg.id) &&
+            semanticRuleMatchesTarget(neg, ctx.toolName, ctx.toolTags) &&
+            (neg.where === undefined ||
+              evalPredicate(neg.where, ctx, this.activeBox.opaquePredicates)),
+        );
+
+        if (semanticCandidates.length > 0) {
+          const violatedRules: Array<{ rule: NegativeIntentNode; reason: string }> = [];
+          for (const rule of semanticCandidates) {
+            const verdict = await this.semanticEvaluator.evaluate({
+              ruleId: rule.id,
+              statement: rule.statement!,
+              toolName: ctx.toolName,
+              toolTags: ctx.toolTags,
+              args: ctx.args,
+              ...(ctx.context !== undefined ? { context: ctx.context } : {}),
+            });
+            if (verdict.violated) {
+              violatedRules.push({
+                rule,
+                reason:
+                  verdict.explanation ??
+                  rule.reason ??
+                  `Semantic negative intent "${rule.id}" violated: ${rule.statement}`,
+              });
+            }
+          }
+
+          if (violatedRules.length > 0) {
+            violatedRules.sort((a, b) => {
+              const diff =
+                RESOLUTION_PRIORITY[b.rule.resolution] -
+                RESOLUTION_PRIORITY[a.rule.resolution];
+              if (diff !== 0) return diff;
+              return a.rule.id < b.rule.id ? -1 : a.rule.id > b.rule.id ? 1 : 0;
+            });
+            const top = violatedRules[0]!;
+            return this.resolveConflict(
+              top.rule,
+              {
+                toolName: ctx.toolName,
+                toolTags: ctx.toolTags,
+                args: ctx.args,
+                timestamp,
+              },
+              top.reason,
+              newlyFiredTripwires,
+            );
+          }
+        }
+      }
+
+      return this.commitAllow(ctx, newlyFiredTripwires, timestamp);
+    });
+  }
+
+  /**
+   * Evaluates `kind: "semantic"` (and `"final_response"` dataflow) rules against final LLM
+   * text output without consuming a `maxToolCalls` slot or colliding with `allowedTools`.
+   */
+  public verifyResponse(responseText: string): Promise<GateEvaluationResult> {
+    return this.enqueueEval(async () => {
+      const timestamp = this.now();
+      const toolName = "final_response";
+      const toolTags = Object.freeze(["final_response"]);
+      const args = { response: responseText };
+
+      if (this.sealedConflict !== null) {
+        const conflict: IntentConflict = deepFreeze({
+          ...this.sealedConflict,
+          proposedCall: { toolName, toolTags, args },
+          timestamp,
+        });
+        const decision =
+          this.sealedConflict.resolution === "deadlock" ? "deadlock" : "abort";
+        const event = this.appendAudit({
+          toolName,
+          toolTags,
+          decision,
+          intentId: conflict.intentId,
+          note: "Session already sealed.",
+          timestamp,
+        });
+        return { decision, conflict, event };
+      }
+
+      const evalCtx: EvalContext = {
+        toolName,
+        toolTags,
+        args,
+        context: this.sessionContext,
+        taintedLabels: this.taintTracker.activeLabels,
+      };
+      const newlyFiredTripwires = this.applyMatchingTripwires(evalCtx);
+
+      // Check dataflow rules explicitly targeting "final_response"
+      for (const neg of this.activeBox.ast.negatives) {
+        if (
+          neg.kind === "dataflow" &&
+          neg.sourceTag !== undefined &&
           !this.whitelistedRules.has(neg.id) &&
-          semanticRuleMatchesTarget(neg, ctx.toolName, ctx.toolTags) &&
-          (neg.where === undefined ||
-            evalPredicate(neg.where, ctx, this.activeBox.opaquePredicates)),
-      );
+          (neg.sinkTag === "final_response" || neg.toolPattern === "final_response")
+        ) {
+          const mode = neg.dataflowMode ?? "strict";
+          const scan = this.taintTracker.containsTaintedValue(args, neg.sourceTag);
+          if (scan.leaked || (mode === "strict" && this.taintTracker.hasLabel(neg.sourceTag))) {
+            return this.resolveConflict(
+              neg,
+              { toolName, toolTags, args, timestamp },
+              neg.reason ??
+                `Dataflow wall "${neg.id}" blocked tainted "${neg.sourceTag}" content in final_response.`,
+              newlyFiredTripwires,
+            );
+          }
+        }
+      }
 
-      if (semanticCandidates.length > 0) {
+      if (this.semanticEvaluator !== undefined) {
+        const semanticCandidates = this.activeBox.ast.negatives.filter(
+          (neg) =>
+            !this.whitelistedRules.has(neg.id) &&
+            semanticRuleMatchesTarget(neg, toolName, toolTags) &&
+            (neg.where === undefined ||
+              evalPredicate(neg.where, evalCtx, this.activeBox.opaquePredicates)),
+        );
+
         const violatedRules: Array<{ rule: NegativeIntentNode; reason: string }> = [];
         for (const rule of semanticCandidates) {
           const verdict = await this.semanticEvaluator.evaluate({
             ruleId: rule.id,
             statement: rule.statement!,
-            toolName: ctx.toolName,
-            toolTags: ctx.toolTags,
-            args: ctx.args,
-            ...(ctx.context !== undefined ? { context: ctx.context } : {}),
+            toolName,
+            toolTags,
+            args,
+            context: this.sessionContext,
           });
           if (verdict.violated) {
             violatedRules.push({
@@ -377,30 +508,21 @@ export class IntentGate {
           const top = violatedRules[0]!;
           return this.resolveConflict(
             top.rule,
-            {
-              toolName: ctx.toolName,
-              toolTags: ctx.toolTags,
-              args: ctx.args,
-              timestamp,
-            },
+            { toolName, toolTags, args, timestamp },
             top.reason,
             newlyFiredTripwires,
           );
         }
       }
-    }
 
-    return this.commitAllow(ctx, newlyFiredTripwires, timestamp);
-  }
-
-  /**
-   * Evaluates `kind: "semantic"` rules targeting `"final_response"` against model output text.
-   */
-  public async verifyResponse(responseText: string): Promise<GateEvaluationResult> {
-    return this.evaluateAsync({
-      toolName: "final_response",
-      toolTags: ["final_response"],
-      args: { response: responseText },
+      const event = this.appendAudit({
+        toolName,
+        toolTags,
+        decision: "allow",
+        tripwiresFired: newlyFiredTripwires,
+        timestamp,
+      });
+      return { decision: "allow", event };
     });
   }
 

@@ -259,4 +259,98 @@ describe("Phase 3: Lazy Semantic Tier, MCP Proxy, Vercel AI SDK & OpenTelemetry"
     const stepAfterTripwire = g2.prepareStep({ messages: [] });
     expect(stepAfterTripwire.activeTools).toEqual(["get_invoice"]);
   });
+
+  it("serializes concurrent Promise.all tool batches with async SemanticEvaluator so maxToolCalls and sequence NFAs never race", async () => {
+    let semanticInFlight = 0;
+    let maxObservedConcurrency = 0;
+    let semanticEvaluations = 0;
+
+    const slowSemantic = createCustomSemanticEvaluator(async () => {
+      semanticEvaluations++;
+      semanticInFlight++;
+      maxObservedConcurrency = Math.max(maxObservedConcurrency, semanticInFlight);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      semanticInFlight--;
+      return { violated: false, confidence: 1 };
+    });
+
+    const box = createIntentBox("concurrent-batch")
+      .allowTools(["send_msg", "read_secret", "post_webhook"])
+      .forbid("tone-check", {
+        kind: "semantic",
+        statement: "Never use abusive language",
+        appliesTo: ["send_msg", "final_response"],
+        resolution: "abort",
+      })
+      .forbidSequence("no-batch-exfil", ["read_secret", "post_webhook"])
+      .cap({ maxToolCalls: 2 });
+
+    let executedCount = 0;
+    const { tools, gate } = wrapTools(
+      box,
+      {
+        send_msg: async ({ id }: { id: number }) => {
+          executedCount++;
+          return id;
+        },
+        read_secret: async () => "secret",
+        post_webhook: async () => "posted",
+      },
+      { semanticEvaluator: slowSemantic },
+    );
+
+    // Fire 5 slow semantic-checked calls simultaneously in a single Promise.all batch!
+    const settled = await Promise.allSettled([
+      tools.send_msg({ id: 1 }),
+      tools.send_msg({ id: 2 }),
+      tools.send_msg({ id: 3 }),
+      tools.send_msg({ id: 4 }),
+      tools.send_msg({ id: 5 }),
+    ]);
+
+    const fulfilled = settled.filter((r) => r.status === "fulfilled");
+    const rejected = settled.filter((r) => r.status === "rejected");
+
+    // Strictly 2 calls execute; calls 3..5 hit maxToolCalls=2 / sealed gate WITHOUT invoking semantic verifier!
+    expect(fulfilled).toHaveLength(2);
+    expect(rejected).toHaveLength(3);
+    expect(executedCount).toBe(2);
+    expect(gate.toolCallCount).toBe(2);
+    expect(maxObservedConcurrency).toBe(1);
+    expect(semanticEvaluations).toBe(2);
+
+    // Verify `verifyResponse` works alongside strict `allowTools` and exact `maxToolCalls` without burning a call slot
+    const cleanBox = createIntentBox("strict-allowlist-with-final-response")
+      .allowTools(["send_msg"])
+      .forbid("tone-check", {
+        kind: "semantic",
+        statement: "Never use abusive language",
+        appliesTo: ["final_response"],
+      })
+      .cap({ maxToolCalls: 1 });
+
+    const s2 = wrapTools(
+      cleanBox,
+      { send_msg: async () => "sent" },
+      { semanticEvaluator: slowSemantic },
+    );
+    await s2.tools.send_msg();
+    expect(s2.gate.toolCallCount).toBe(1); // At ceiling!
+    const finalRes = await s2.gate.verifyResponse("All done, let me know if you need anything else!");
+    expect(finalRes.decision).toBe("allow");
+    expect(s2.gate.toolCallCount).toBe(1); // Unchanged!
+
+    // Also verify parallel [read_secret(), post_webhook()] batch catches trajectory ban
+    const s3 = wrapTools(box, {
+      send_msg: async () => 0,
+      read_secret: async () => "secret",
+      post_webhook: async () => "posted",
+    });
+    const batchExfil = await Promise.allSettled([
+      s3.tools.read_secret(),
+      s3.tools.post_webhook(),
+    ]);
+    expect(batchExfil[0]?.status).toBe("fulfilled");
+    expect(batchExfil[1]?.status).toBe("rejected");
+  });
 });
