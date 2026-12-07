@@ -67,6 +67,7 @@ export {
 } from "./checkpoint.js";
 
 export {
+  detectSecrets,
   shannonEntropy,
   TaintTracker,
   type SerializedTaintState,
@@ -83,6 +84,7 @@ export {
   IntentGate,
   IntentSession,
   type GateEvaluationResult,
+  type IntentGateSnapshot,
   type ProposedToolInvocation,
   type ResumeEscalationDecision,
   type ResumeSessionOptions,

@@ -7,6 +7,7 @@ import type {
   IntentBoxAST,
   IntentConflict,
   IntentSessionOptions,
+  NarrowedIntentBox,
   NegativeIntentNode,
   OpaquePredicateFn,
   Resolution,
@@ -78,6 +79,18 @@ export interface ResumeEscalationDecision {
 export interface ResumeSessionOptions extends IntentSessionOptions {
   readonly secret?: string;
   readonly opaquePredicates?: ReadonlyMap<string, OpaquePredicateFn>;
+}
+
+/**
+ * Full serializable snapshot of an IntentGate session (policy AST + live call counts,
+ * spend, taint values, trajectory automaton state, fired tripwires, audit log, and seal).
+ */
+export interface IntentGateSnapshot {
+  readonly version: "0.2";
+  readonly boxAst: IntentBoxAST;
+  readonly gateState: EscalationGateSnapshot;
+  readonly sealedConflict: IntentConflict | null;
+  readonly capturedAt: number;
 }
 
 const RESOLUTION_PRIORITY: Readonly<Record<Resolution, number>> = {
@@ -263,6 +276,86 @@ export class IntentGate {
       context: this.sessionContext,
       taintedLabels: this.taintTracker.activeLabels,
     });
+  }
+
+  /**
+   * Scans arbitrary untagged tool output for built-in secret patterns (API keys, JWTs,
+   * cloud tokens, PEM keys, sensitive `.env` assignments) and taints `label` only if
+   * secrets are found. Returns the number of detected secrets.
+   */
+  public scanOutputForSecrets(
+    toolName: string,
+    output: unknown,
+    label = "secrets",
+  ): number {
+    const count = this.taintTracker.scanAndTaintSecrets(label, output);
+    if (count > 0) {
+      this.applyMatchingTripwires({
+        toolName,
+        toolTags: [label],
+        args: undefined,
+        context: this.sessionContext,
+        taintedLabels: this.taintTracker.activeLabels,
+      });
+    }
+    return count;
+  }
+
+  /**
+   * Captures a frozen, JSON-serializable snapshot of this gate's policy AST and live
+   * runtime state (counters, taint, trajectory, tripwires, audit log, seal) for
+   * persistence across stateless HTTP/queue turns.
+   */
+  public snapshot(): IntentGateSnapshot {
+    return deepFreeze({
+      version: "0.2",
+      boxAst: this.activeBox.toAST(),
+      gateState: this.exportGateState(),
+      sealedConflict: this.sealedConflict,
+      capturedAt: this.now(),
+    });
+  }
+
+  /**
+   * Rehydrates an IntentGate from a previously captured {@link IntentGateSnapshot}.
+   */
+  public static fromSnapshot(
+    snapshot: IntentGateSnapshot,
+    options: ResumeSessionOptions = {},
+  ): IntentGate {
+    const box = boxFromAST(snapshot.boxAst, options.opaquePredicates);
+    const gate = new IntentGate(box, options);
+    gate.restoreFromSnapshot(snapshot.gateState);
+    gate.sealedConflict = snapshot.sealedConflict;
+    return gate;
+  }
+
+  /**
+   * Monotonically forks this live gate for a sub-agent. The child gate receives a
+   * narrowed copy of the active IntentBox (optionally tightened via `narrowFn`) and
+   * inherits a cloned snapshot of live taint, trajectory, call count, cost, and seal
+   * state. Child actions cannot mutate the parent gate or relax parent boundaries.
+   */
+  public fork(
+    childId: string,
+    narrowFn?: (box: NarrowedIntentBox) => NarrowedIntentBox,
+    options: IntentSessionOptions = {},
+  ): IntentGate {
+    const baseFork = this.activeBox.fork(childId);
+    const childBox = narrowFn !== undefined ? narrowFn(baseFork) : baseFork;
+    const childGate = new IntentGate(childBox, {
+      now: this.now,
+      ...(this.semanticEvaluator !== undefined
+        ? { semanticEvaluator: this.semanticEvaluator }
+        : {}),
+      ...options,
+    });
+    childGate.restoreFromSnapshot(this.exportGateState());
+    childGate.sealedConflict = this.sealedConflict;
+    if (options.context !== undefined) {
+      childGate.updateContext(options.context);
+    }
+    return childGate;
   }
 
   /** Records incremental USD spend against `caps.maxCostUsd`. */
@@ -530,17 +623,13 @@ export class IntentGate {
    * Emits a signed (HMAC-SHA256) or checksummed JSON-serializable EscalationToken
    * capturing the full gate state so execution can pause and resume across workers/requests.
    */
-  public async createEscalationToken(
-    conflict: IntentConflict,
-    options: CreateCheckpointOptions = {},
-  ): Promise<EscalationToken> {
-    const createdAt = this.now();
+  private exportGateState(): EscalationGateSnapshot {
     const reboundObj: Record<string, number> = {};
     for (const [k, v] of this.reboundCounts) {
       reboundObj[k] = v;
     }
 
-    const gateState: EscalationGateSnapshot = {
+    return {
       startedAt: this.startedAt,
       callCount: this.callCount,
       costUsd: this.costUsd,
@@ -552,6 +641,14 @@ export class IntentGate {
       trajectoryState: this.trajectoryEngine.exportState(),
       auditLedger: [...this.auditLedger],
     };
+  }
+
+  public async createEscalationToken(
+    conflict: IntentConflict,
+    options: CreateCheckpointOptions = {},
+  ): Promise<EscalationToken> {
+    const createdAt = this.now();
+    const gateState = this.exportGateState();
 
     const tokenId = `esc_${fnv1a64(`${this.activeBox.id}:${conflict.intentId}:${createdAt}`)}`;
     const snapshot: EscalationSnapshot = {

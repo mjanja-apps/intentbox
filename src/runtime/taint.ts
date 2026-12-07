@@ -7,6 +7,70 @@ const EMAIL_EXTRACTOR_RE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
 const BASE64_CANDIDATE_RE = /[A-Za-z0-9+/_-]{12,}={0,2}/g;
 const HEX_CANDIDATE_RE = /[0-9a-fA-F]{16,}/g;
 
+/**
+ * Built-in structured secret detectors (API keys, cloud tokens, JWTs, PEM headers,
+ * and sensitive KEY=VALUE assignments) — all linear-time, ReDoS-safe patterns.
+ */
+const BUILTIN_SECRET_PATTERNS: readonly RegExp[] = [
+  // Stripe / OpenAI / Anthropic style prefixed keys
+  /\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{12,}\b/g,
+  /\bsk-(?:proj-|ant-[a-z0-9]+-)?[A-Za-z0-9_-]{20,}\b/g,
+  // AWS access key IDs
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
+  // GitHub personal/OAuth/app tokens
+  /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
+  // Slack tokens
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
+  // Google API keys
+  /\bAIza[0-9A-Za-z_-]{35}\b/g,
+  // JWTs (header.payload.signature)
+  /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
+  // PEM private key blocks (capture header + body snippet)
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{16,128}/g,
+];
+
+const ENV_ASSIGNMENT_RE =
+  /(?:^|[\r\n])\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*["']?([^\r\n"'#]{4,})["']?/g;
+
+/**
+ * Extracts structured secret/credential tokens from arbitrary text (API keys, JWTs,
+ * cloud tokens, PEM headers, and `.env` assignments whose key name looks sensitive).
+ */
+export function detectSecrets(input: string): string[] {
+  if (input.length === 0) return [];
+  const found = new Set<string>();
+
+  for (const pattern of BUILTIN_SECRET_PATTERNS) {
+    pattern.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(input)) !== null) {
+      const value = match[0].trim();
+      if (value.length >= 8) {
+        found.add(value);
+      }
+      if (found.size >= MAX_INDEXED_TOKENS_PER_LABEL) {
+        return [...found];
+      }
+    }
+  }
+
+  ENV_ASSIGNMENT_RE.lastIndex = 0;
+  let envMatch: RegExpExecArray | null;
+  while ((envMatch = ENV_ASSIGNMENT_RE.exec(input)) !== null) {
+    const key = envMatch[1] ?? "";
+    const val = (envMatch[2] ?? "").trim();
+    if (val.length >= 4 && DEFAULT_SENSITIVE_KEY_RE.test(key)) {
+      found.add(val);
+      if (found.size >= MAX_INDEXED_TOKENS_PER_LABEL) {
+        break;
+      }
+    }
+  }
+
+  return [...found];
+}
+
 const MAX_SCAN_DEPTH = 8;
 const MAX_INDEXED_TOKENS_PER_LABEL = 256;
 
@@ -219,6 +283,11 @@ export class TaintTracker {
           }
         }
 
+        // Extract structured secret patterns (API keys, JWTs, PEM, sensitive .env values)
+        for (const secret of detectSecrets(trimmed)) {
+          this.registerSensitiveValue(label, secret);
+        }
+
         // Extract high-entropy tokens (API keys, JWTs, secrets)
         const tokens = trimmed.split(/[\s,;:"'<>()[\]{}]+/);
         for (const tok of tokens) {
@@ -247,6 +316,52 @@ export class TaintTracker {
     };
 
     walk(output, null, 0);
+  }
+
+  /**
+   * Scans arbitrary untagged tool output for structured secrets (API keys, JWTs,
+   * cloud tokens, PEM keys, sensitive `.env` assignments). Only taints `label`
+   * if one or more secrets are actually detected. Returns the count of detected secrets.
+   */
+  public scanAndTaintSecrets(label: string, output: unknown): number {
+    if (label.length === 0) return 0;
+    let count = 0;
+
+    const walk = (val: unknown, keyHint: string | null, depth: number): void => {
+      if (depth > MAX_SCAN_DEPTH || val === null || val === undefined) {
+        return;
+      }
+      if (typeof val === "string") {
+        const trimmed = val.trim();
+        if (trimmed.length === 0) return;
+
+        if (keyHint !== null && this.sensitiveKeyRe.test(keyHint) && trimmed.length >= 6) {
+          this.registerSensitiveValue(label, trimmed);
+          count++;
+        }
+
+        const detected = detectSecrets(trimmed);
+        for (const secret of detected) {
+          this.registerSensitiveValue(label, secret);
+          count++;
+        }
+        return;
+      }
+      if (Array.isArray(val)) {
+        for (const item of val) {
+          walk(item, keyHint, depth + 1);
+        }
+        return;
+      }
+      if (typeof val === "object") {
+        for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+          walk(v, k, depth + 1);
+        }
+      }
+    };
+
+    walk(output, null, 0);
+    return count;
   }
 
   /**
