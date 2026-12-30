@@ -1,3 +1,8 @@
+import {
+  IntentAbortError,
+  IntentCheckpointError,
+  IntentDeadlockError,
+} from "../ast/types.js";
 import type {
   AnyIntentBox,
   AuditEvent,
@@ -29,7 +34,7 @@ import {
   type EscalationToken,
 } from "./checkpoint.js";
 import { evalPredicate, matchesGlob } from "./evaluator.js";
-import { TaintTracker } from "./taint.js";
+import { TaintTracker, type ExportTaintOptions } from "./taint.js";
 import { TrajectoryEngine } from "./trajectory.js";
 
 export interface ProposedToolInvocation {
@@ -65,6 +70,12 @@ export type GateEvaluationResult =
       readonly conflict: IntentConflict;
       readonly event: AuditEvent;
     };
+
+/** Subset of GateEvaluationResult that always carries a `conflict` (no "allow"/"override"). */
+export type BlockedGateResult = Extract<
+  GateEvaluationResult,
+  { decision: Exclude<GateDecisionKind, "allow" | "override"> }
+>;
 
 export interface ResumeEscalationDecision {
   readonly approved: boolean;
@@ -306,11 +317,11 @@ export class IntentGate {
    * runtime state (counters, taint, trajectory, tripwires, audit log, seal) for
    * persistence across stateless HTTP/queue turns.
    */
-  public snapshot(): IntentGateSnapshot {
+  public snapshot(options: ExportTaintOptions = {}): IntentGateSnapshot {
     return deepFreeze({
       version: "0.2",
       boxAst: this.activeBox.toAST(),
-      gateState: this.exportGateState(),
+      gateState: this.exportGateState(options),
       sealedConflict: this.sealedConflict,
       capturedAt: this.now(),
     });
@@ -416,6 +427,34 @@ export class IntentGate {
     return this.commitAllow(precheck.ctx, precheck.newlyFiredTripwires, precheck.timestamp);
   }
 
+  /**
+   * Re-runs the deterministic evaluation for `invocation` WITHOUT committing
+   * call-count, trajectory, or audit state, and honoring currently whitelisted
+   * rules. Returns the blocking `GateEvaluationResult` if another rule still
+   * matches the call, or `null` if the call would pass (no rule matches after
+   * whitelisted exclusions). Used after an escalation override to ensure no
+   * secondary rule still blocks the invocation.
+   */
+  public reEvaluateDeterministic(
+    invocation: ProposedToolInvocation,
+    options: { readonly excludeRuleIds?: readonly string[] } = {},
+  ): BlockedGateResult | null {
+    const toAdd = options.excludeRuleIds ?? [];
+    for (const id of toAdd) {
+      this.whitelistedRules.add(id);
+    }
+    try {
+      const precheck = this.evaluateDeterministicWithoutCommit(invocation);
+      if (precheck.kind !== "pass") {
+        return precheck.result as BlockedGateResult;
+      }
+      return null;
+    } finally {
+      for (const id of toAdd) {
+        this.whitelistedRules.delete(id);
+      }
+    }
+  }
   private enqueueEval<T>(task: () => Promise<T>): Promise<T> {
     const next = this.evalMutex.then(task, task);
     this.evalMutex = next.then(
@@ -535,6 +574,8 @@ export class IntentGate {
         args,
         context: this.sessionContext,
         taintedLabels: this.taintTracker.activeLabels,
+        taintCheck: (label, value) =>
+          this.taintTracker.containsTaintedValue(value, label).leaked,
       };
       const newlyFiredTripwires = this.applyMatchingTripwires(evalCtx);
 
@@ -623,8 +664,9 @@ export class IntentGate {
    * Emits a signed (HMAC-SHA256) or checksummed JSON-serializable EscalationToken
    * capturing the full gate state so execution can pause and resume across workers/requests.
    */
-  private exportGateState(): EscalationGateSnapshot {
+  private exportGateState(options: ExportTaintOptions = {}): EscalationGateSnapshot {
     const reboundObj: Record<string, number> = {};
+
     for (const [k, v] of this.reboundCounts) {
       reboundObj[k] = v;
     }
@@ -637,12 +679,11 @@ export class IntentGate {
       firedTripwires: [...this.firedTripwires].sort(),
       whitelistedRules: [...this.whitelistedRules].sort(),
       reboundCounts: reboundObj,
-      taintState: this.taintTracker.exportState(),
+      taintState: this.taintTracker.exportState(options),
       trajectoryState: this.trajectoryEngine.exportState(),
       auditLedger: [...this.auditLedger],
     };
   }
-
   public async createEscalationToken(
     conflict: IntentConflict,
     options: CreateCheckpointOptions = {},
@@ -650,7 +691,20 @@ export class IntentGate {
     const createdAt = this.now();
     const gateState = this.exportGateState();
 
-    const tokenId = `esc_${fnv1a64(`${this.activeBox.id}:${conflict.intentId}:${createdAt}`)}`;
+    // Refuse to mint an unsigned token whose payload carries sensitive taint values
+    // unless the caller explicitly opts in (plaintext would be recoverable from the
+    // fingerprint-matched values in an unsigned token over HTTP/queues).
+    const taintHasSecrets =
+      Object.keys(gateState.taintState.fingerprintsByLabel ?? {}).length > 0;
+    if (taintHasSecrets && options.secret === undefined && !options.allowUnsignedWithSecrets) {
+      throw new IntentCheckpointError(
+        "createEscalationToken(): taint state contains sensitive values but no signing " +
+          "secret was provided. Pass `secret` to sign the token, or set " +
+          "`allowUnsignedWithSecrets: true` to explicitly opt into an unsigned token.",
+      );
+    }
+
+    const tokenId = `esc_${fnv1a64(`${this.activeBox.id}:${conflict.intentId}:${createdAt}`)}_${globalThis.crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const snapshot: EscalationSnapshot = {
       version: "0.1",
       tokenId,
@@ -756,6 +810,8 @@ export class IntentGate {
       args: invocation.args,
       context: mergedContext,
       taintedLabels: this.taintTracker.activeLabels,
+      taintCheck: (label, value) =>
+        this.taintTracker.containsTaintedValue(value, label).leaked,
     };
 
     if (this.sealedConflict !== null) {

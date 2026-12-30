@@ -23,6 +23,19 @@ function buildUserPrompt(input: SemanticCheckInput): string {
   });
 }
 
+/**
+ * Resolves an AbortSignal that fires after `timeoutMs`, guarding for runtimes
+ * without `AbortSignal.timeout` by falling back to `AbortController` + `setTimeout`.
+ */
+function timeoutSignal(timeoutMs: number): AbortSignal {
+  if (typeof AbortSignal.timeout === "function") {
+    return AbortSignal.timeout(timeoutMs);
+  }
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), timeoutMs);
+  return controller.signal;
+}
+
 function parseVerdictJson(rawText: string, threshold: number): SemanticCheckVerdict {
   const trimmed = rawText.trim();
   const jsonStart = trimmed.indexOf("{");
@@ -37,16 +50,27 @@ function parseVerdictJson(rawText: string, threshold: number): SemanticCheckVerd
   }
   try {
     const parsed = JSON.parse(trimmed.slice(jsonStart, jsonEnd + 1)) as Record<string, unknown>;
-    const rawViolated = Boolean(parsed["violated"]);
-    const confidence =
-      typeof parsed["confidence"] === "number" && Number.isFinite(parsed["confidence"])
-        ? parsed["confidence"]
-        : 1;
+    // Require `violated` to be a real boolean; coerce non-boolean to a failing-closed violation.
+    if (typeof parsed["violated"] !== "boolean") {
+      return {
+        violated: true,
+        confidence: 1,
+        explanation: "Semantic verifier returned non-boolean 'violated' (failing closed).",
+      };
+    }
+    let rawConfidence = 1;
+    if (
+      typeof parsed["confidence"] === "number" &&
+      Number.isFinite(parsed["confidence"])
+    ) {
+      rawConfidence = parsed["confidence"];
+    }
+    const confidence = Math.min(1, Math.max(0, rawConfidence));
     const explanation =
       typeof parsed["explanation"] === "string" ? parsed["explanation"] : undefined;
 
     return {
-      violated: rawViolated && confidence >= threshold,
+      violated: parsed["violated"] && confidence >= threshold,
       confidence,
       ...(explanation !== undefined ? { explanation } : {}),
     };
@@ -65,6 +89,8 @@ export interface OllamaSemanticOptions {
   readonly baseUrl?: string;
   /** Minimum confidence in [0, 1] required to trigger violation. Defaults to 0.5. */
   readonly confidenceThreshold?: number;
+  /** Request timeout in ms. Defaults to 10_000. */
+  readonly timeoutMs?: number;
   readonly fetchImpl?: typeof fetch;
 }
 
@@ -76,6 +102,7 @@ export function createOllamaSemanticEvaluator(
 ): SemanticEvaluator {
   const baseUrl = (options.baseUrl ?? "http://127.0.0.1:11434").replace(/\/+$/, "");
   const threshold = options.confidenceThreshold ?? 0.5;
+  const timeoutMs = options.timeoutMs ?? 10_000;
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
 
   return Object.freeze({
@@ -93,6 +120,7 @@ export function createOllamaSemanticEvaluator(
             { role: "user", content: buildUserPrompt(input) },
           ],
         }),
+        signal: timeoutSignal(timeoutMs),
       });
 
       if (!response.ok) {
@@ -115,6 +143,8 @@ export interface OpenAICompatibleSemanticOptions {
   readonly baseUrl?: string;
   /** Minimum confidence in [0, 1] required to trigger violation. Defaults to 0.5. */
   readonly confidenceThreshold?: number;
+  /** Request timeout in ms. Defaults to 10_000. */
+  readonly timeoutMs?: number;
   readonly fetchImpl?: typeof fetch;
 }
 
@@ -126,6 +156,7 @@ export function createOpenAICompatibleSemanticEvaluator(
 ): SemanticEvaluator {
   const baseUrl = (options.baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
   const threshold = options.confidenceThreshold ?? 0.5;
+  const timeoutMs = options.timeoutMs ?? 10_000;
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
 
   return Object.freeze({
@@ -145,6 +176,7 @@ export function createOpenAICompatibleSemanticEvaluator(
             { role: "user", content: buildUserPrompt(input) },
           ],
         }),
+        signal: timeoutSignal(timeoutMs),
       });
 
       if (!response.ok) {

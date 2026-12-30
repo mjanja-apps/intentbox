@@ -3,6 +3,7 @@ import type {
   IntentBoxAST,
   NegativeIntentNode,
   Resolution,
+  TripwireNode,
 } from "./types.js";
 import { matchesGlob } from "../runtime/evaluator.js";
 
@@ -22,6 +23,16 @@ const RESOLUTION_SEVERITY: Readonly<Record<Resolution, number>> = {
  */
 export function fnv1a64(input: string): string {
   let hash = FNV_OFFSET_BASIS_64;
+  // Encode as UTF-8 bytes so the fingerprint is stable across languages (Rust,
+  // Python, Go) that hash the raw UTF-8 octets of the canonical JSON.
+  const bytes = typeof TextEncoder === "function" ? new TextEncoder().encode(input) : null;
+  if (bytes !== null) {
+    for (let i = 0; i < bytes.length; i++) {
+      hash ^= BigInt(bytes[i]!);
+      hash = (hash * FNV_PRIME_64) & FNV_MASK_64;
+    }
+    return hash.toString(16).padStart(16, "0");
+  }
   for (let i = 0; i < input.length; i++) {
     const code = input.charCodeAt(i);
     const lo = BigInt(code & 0xff);
@@ -169,6 +180,206 @@ export function hashBox(box: AnyIntentBox): string {
   return hashAST(box.ast);
 }
 
+function resolutionSeverity(r: Resolution): number {
+  return RESOLUTION_SEVERITY[r];
+}
+
+/**
+ * Compares two versions of the same negative intent node and returns a widening
+ * reason string if `newNode` relaxes (or ambiguously changes) `oldNode`, or `null`
+ * if the change is provably a tightening or a no-op. When static analysis cannot
+ * prove tightening (e.g. arbitrary `where` predicate rewrites), the modification is
+ * treated as potentially widened.
+ */
+function compareNegativeNodeWiden(
+  oldNode: NegativeIntentNode,
+  newNode: NegativeIntentNode,
+): string | null {
+  // Resolution weakening.
+  if (
+    resolutionSeverity(newNode.resolution) < resolutionSeverity(oldNode.resolution)
+  ) {
+    return `weakened resolution from "${oldNode.resolution}" to "${newNode.resolution}"`;
+  }
+  if (
+    oldNode.resolution === "rebound" &&
+    newNode.resolution === "rebound" &&
+    (newNode.maxRebounds ?? 2) > (oldNode.maxRebounds ?? 2)
+  ) {
+    return `raised maxRebounds from ${oldNode.maxRebounds ?? 2} to ${newNode.maxRebounds ?? 2}`;
+  }
+
+  // `where` weakening: unconditional (no where) → conditional is tightening, not widening.
+  // Conditional → unconditional is widening. Both present → can't prove tightening.
+  if (oldNode.where !== undefined && newNode.where === undefined) {
+    return `removed conditional predicate where (became unconditional ban)`;
+  }
+  if (oldNode.where !== undefined && newNode.where !== undefined) {
+    return `modified where predicate (cannot prove tightening)`;
+  }
+
+  // toolPattern widening.
+  if (oldNode.toolPattern !== undefined && newNode.toolPattern === undefined) {
+    return `removed toolPattern restriction`;
+  }
+  if (
+    oldNode.toolPattern !== undefined &&
+    newNode.toolPattern !== undefined &&
+    oldNode.toolPattern !== newNode.toolPattern
+  ) {
+    const oldIsWild = oldNode.toolPattern === "*";
+    const newIsWild = newNode.toolPattern === "*";
+    if (!oldIsWild && newIsWild) {
+      return `widened toolPattern from "${oldNode.toolPattern}" to "*"`;
+    }
+    if (oldIsWild && !newIsWild) {
+      return null; // wildcard → specific is narrowing, not widening
+    }
+    // Any other pattern rewrite: cannot prove tightening.
+    return `changed toolPattern from "${oldNode.toolPattern}" to "${newNode.toolPattern}"`;
+  }
+
+  // toolTags: removing tags broadens which tools the rule applies to → widening.
+  const oldTags = oldNode.toolTags ?? [];
+  const newTags = newNode.toolTags ?? [];
+  if (oldTags.length > 0 && newTags.length === 0) {
+    return `removed toolTags (${oldTags.join(",")}), broadening rule scope`;
+  }
+  const oldTagSet = new Set(oldTags);
+  const newTagSet = new Set(newTags);
+  const removedTags = oldTags.filter((t) => !newTagSet.has(t));
+  if (removedTags.length > 0) {
+    return `removed toolTags (${removedTags.join(",")}), broadening rule scope`;
+  }
+
+  // dataflowMode: strict → value is weakening.
+  if (
+    oldNode.dataflowMode === "strict" &&
+    newNode.dataflowMode === "value"
+  ) {
+    return `weakened dataflowMode from "strict" to "value"`;
+  }
+  if (oldNode.dataflowMode !== newNode.dataflowMode) {
+    return `changed dataflowMode from "${String(
+      oldNode.dataflowMode,
+    )}" to "${String(newNode.dataflowMode)}"`;
+  }
+
+  // sequence: fewer steps = easier to trigger → widening.
+  const oldSeq = oldNode.sequence ?? [];
+  const newSeq = newNode.sequence ?? [];
+  if (oldSeq.length > 0 && newSeq.length === 0) {
+    return `emptied sequence`;
+  }
+  if (oldSeq.length > newSeq.length) {
+    return `shortened sequence from ${oldSeq.length} to ${newSeq.length} steps`;
+  }
+  if (oldSeq.length !== newSeq.length) {
+    return `modified sequence (cannot prove tightening)`;
+  }
+
+  // withinSteps: larger window = easier to trigger → widening.
+  if (
+    oldNode.withinSteps !== undefined &&
+    newNode.withinSteps !== undefined &&
+    newNode.withinSteps > oldNode.withinSteps
+  ) {
+    return `increased withinSteps from ${oldNode.withinSteps} to ${newNode.withinSteps}`;
+  }
+  if (
+    oldNode.withinSteps === undefined &&
+    newNode.withinSteps !== undefined
+  ) {
+    return `added withinSteps ${newNode.withinSteps} (tightening)`;
+  }
+  if (
+    oldNode.withinSteps !== undefined &&
+    newNode.withinSteps === undefined
+  ) {
+    return `removed withinSteps (unbounded sequence)`;
+  }
+
+  // correlatePath removal → widening.
+  if (oldNode.correlatePath !== undefined && newNode.correlatePath === undefined) {
+    return `removed correlatePath`;
+  }
+
+  // appliesTo (semantic) removal → widening.
+  const oldApplies = oldNode.appliesTo ?? [];
+  const newApplies = newNode.appliesTo ?? [];
+  if (oldApplies.length > 0 && newApplies.length === 0) {
+    return `removed appliesTo (${oldApplies.join(",")}), broadening semantic rule scope`;
+  }
+  const removedApplies = oldApplies.filter((t) => !newApplies.includes(t));
+  if (removedApplies.length > 0) {
+    return `removed appliesTo entries (${removedApplies.join(",")}), broadening semantic rule scope`;
+  }
+
+  // sourceTag / sinkTag changes → potentially widened.
+  if (oldNode.sourceTag !== newNode.sourceTag) {
+    return `changed sourceTag from "${String(
+      oldNode.sourceTag,
+    )}" to "${String(newNode.sourceTag)}"`;
+  }
+  if (oldNode.sinkTag !== newNode.sinkTag) {
+    return `changed sinkTag from "${String(
+      oldNode.sinkTag,
+    )}" to "${String(newNode.sinkTag)}"`;
+  }
+
+  return null;
+}
+
+/**
+ * Compares two versions of the same tripwire and returns a widening reason if
+ * `newTripwire` relaxes `oldTripwire`, or `null` if provably tighter / equal.
+ */
+function compareTripwireWiden(
+  oldTw: TripwireNode,
+  newTw: TripwireNode,
+): string | null {
+  // `when` predicate weakening: unconditional (no where-like) → conditional... tripwires use `when`.
+  // If `when` was removed entirely, the tripwire never fires → widening.
+  if (oldTw.when !== undefined && newTw.when === undefined) {
+    return "removed when predicate (tripwire no longer fires)";
+  }
+  if (oldTw.when !== undefined && newTw.when !== undefined) {
+    // Arbitrary predicate rewrite: cannot prove tightening.
+    return "modified when predicate (cannot prove tightening)";
+  }
+
+  // narrow.allowedTools removal → widening (tripwire no longer restricts tools).
+  const oldAllowed = oldTw.narrow.allowedTools ?? [];
+  const newAllowed = newTw.narrow.allowedTools ?? [];
+  if (oldAllowed.length > 0 && newAllowed.length === 0) {
+    return "removed narrow.allowedTools (tripwire no longer narrows tool scope)";
+  }
+  const removedAllowed = oldAllowed.filter((t) => !newAllowed.includes(t));
+  if (removedAllowed.length > 0) {
+    return `removed narrow.allowedTools entries (${removedAllowed.join(",")})`;
+  }
+
+  // narrow.negatives removal → widening.
+  const oldNegs = oldTw.narrow.negatives ?? [];
+  const newNegs = newTw.narrow.negatives ?? [];
+  if (oldNegs.length > 0 && newNegs.length === 0) {
+    return "removed narrow.negatives (tripwire no longer adds constraints)";
+  }
+
+  // narrow.caps relaxation → widening.
+  const oldCaps = oldTw.narrow.caps ?? {};
+  const newCaps = newTw.narrow.caps ?? {};
+  for (const key of ["maxToolCalls", "maxCostUsd", "ttlMs"] as const) {
+    const ov = oldCaps[key];
+    const nv = newCaps[key];
+    if (ov !== undefined && (nv === undefined || nv > ov)) {
+      return `relaxed narrow cap "${key}" from ${String(ov)} to ${String(nv ?? "unlimited")}`;
+    }
+  }
+
+  return null;
+}
+
 export interface IntentBoxDiff {
   readonly identical: boolean;
   readonly hashBefore: string;
@@ -211,22 +422,9 @@ export function diffBoxes(
       modifiedNegatives.push(id);
       const oldNode = negNodeA.get(id)!;
       const newNode = negNodeB.get(id)!;
-      if (RESOLUTION_SEVERITY[newNode.resolution] < RESOLUTION_SEVERITY[oldNode.resolution]) {
-        wideningReasons.push(
-          `Negative intent "${id}" weakened resolution from "${oldNode.resolution}" to "${newNode.resolution}".`,
-        );
-      } else if (
-        oldNode.resolution === "rebound" &&
-        newNode.resolution === "rebound" &&
-        (newNode.maxRebounds ?? 2) > (oldNode.maxRebounds ?? 2)
-      ) {
-        wideningReasons.push(
-          `Negative intent "${id}" raised maxRebounds from ${oldNode.maxRebounds ?? 2} to ${newNode.maxRebounds ?? 2}.`,
-        );
-      } else if (oldNode.where === undefined && newNode.where !== undefined) {
-        wideningReasons.push(
-          `Negative intent "${id}" narrowed from unconditional ban to conditional predicate.`,
-        );
+      const reason = compareNegativeNodeWiden(oldNode, newNode);
+      if (reason !== null) {
+        wideningReasons.push(`Negative intent "${id}" ${reason}`);
       }
     }
   }
@@ -235,6 +433,28 @@ export function diffBoxes(
     if (!negHashB.has(id)) {
       removedNegatives.push(id);
       wideningReasons.push(`Negative intent "${id}" was removed.`);
+    }
+  }
+
+  // Tripwire comparison: flag removed or modified tripwires unless provably stricter.
+  const twMapA = new Map(astA.tripwires.map((t) => [t.id, t]));
+  const twMapB = new Map(astB.tripwires.map((t) => [t.id, t]));
+  for (const [id, twB] of twMapB) {
+    const twA = twMapA.get(id);
+    if (twA === undefined) {
+      // New tripwire added — not a widening by itself.
+      continue;
+    }
+    if (hashValue(twA) !== hashValue(twB)) {
+      const reason = compareTripwireWiden(twA, twB);
+      if (reason !== null) {
+        wideningReasons.push(`Tripwire "${id}" ${reason}`);
+      }
+    }
+  }
+  for (const id of twMapA.keys()) {
+    if (!twMapB.has(id)) {
+      wideningReasons.push(`Tripwire "${id}" was removed (weakening session contractions).`);
     }
   }
 

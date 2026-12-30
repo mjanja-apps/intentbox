@@ -168,15 +168,11 @@ describe("Static Pre-Flight Solver: verify(box)", () => {
     expect(report.errors.some((e) => e.code === "DUPLICATE_RULE_ID")).toBe(true);
   });
 
-  it("detects ReDoS nested quantifiers, overlapping alternations, and .*.*, while allowing fixed-width {n} formats", () => {
+  it("detects ReDoS nested quantifiers, overlapping alternations, and .*.* at predicate build time, while allowing fixed-width {n} formats", () => {
     for (const badPattern of ["^(a+)+$", "^(a|aa)+$", ".*.*"]) {
-      const redosBox = createIntentBox("redos").forbid("bad-regex", {
-        tool: "send_email",
-        where: p.regex("args.body", badPattern),
-      });
-      const report = verify(redosBox);
-      expect(report.valid).toBe(false);
-      expect(report.errors.some((e) => e.code === "UNSAFE_REGEX")).toBe(true);
+      expect(() =>
+        p.regex("args.body", badPattern),
+      ).toThrow(TypeError);
     }
 
     // Fixed-width {n} inside {m} has zero backtracking choice points and MUST pass!

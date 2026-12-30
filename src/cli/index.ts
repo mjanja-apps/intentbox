@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { diffBoxes, fromAST, hashAST } from "../ast/canonical.js";
+import type { IntentBoxAST } from "../ast/types.js";
 import { INTENTBOX_AST_JSON_SCHEMA, validateASTSchema } from "../ast/schema.js";
 import { verify } from "../algebra/verify.js";
 
@@ -21,18 +22,63 @@ Usage:
   intentbox diff <before.json> <after.json> [--fail-on-widen] [--json]
   intentbox hash <policy.json>
   intentbox schema
+  intentbox version
 
 Commands:
   verify   Validate JSON Schema + run static pre-flight contradiction solver
   diff     Compare two policy AST files and flag privilege widenings
   hash     Compute canonical 64-bit FNV-1a structural fingerprint
   schema   Print the formal Draft 2020-12 IntentBoxAST JSON Schema
+  version  Print the IntentBox CLI version
 `;
+
+const VERSION = "0.1.0";
 
 export interface CliIo {
   readFile(path: string): Promise<string>;
   stdout(text: string): void;
   stderr(text: string): void;
+}
+
+/**
+ * Reads, parses, validates against the IntentBoxAST JSON schema, and converts a
+ * policy file into an IntentBox. Any read/parse/validation failure is reported
+ * via `io.stderr` and surfaced as a non-zero exit code rather than an uncaught
+ * exception.
+ */
+async function loadValidatedAST(
+  io: CliIo,
+  file: string,
+  command: string,
+): Promise<IntentBoxAST | null> {
+  let raw: string;
+  try {
+    raw = await io.readFile(file);
+  } catch (err) {
+    io.stderr(`Error reading "${file}" for \`intentbox ${command}\`: ${err instanceof Error ? err.message : String(err)}\n`);
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    io.stderr(`Error parsing "${file}" as JSON for \`intentbox ${command}\`: ${err instanceof Error ? err.message : String(err)}\n`);
+    return null;
+  }
+  const schemaCheck = validateASTSchema(parsed);
+  if (!schemaCheck.valid) {
+    io.stderr(`Schema validation failed for "${file}" in \`intentbox ${command}\`:\n`);
+    for (const e of schemaCheck.errors) {
+      io.stderr(`  [SCHEMA] ${e}\n`);
+    }
+    return null;
+  }
+  try {
+    return fromAST(parsed);
+  } catch (err) {
+    io.stderr(`Error converting "${file}" to IntentBox for \`intentbox ${command}\`: ${err instanceof Error ? err.message : String(err)}\n`);
+    return null;
+  }
 }
 
 /**
@@ -45,6 +91,11 @@ export async function runCli(args: readonly string[], io: CliIo): Promise<number
 
   if (flags.has("--help") || flags.has("-h") || positional.length === 0) {
     io.stdout(USAGE);
+    return 0;
+  }
+
+  if (flags.has("--version") || positional[0] === "version") {
+    io.stdout(`v${VERSION}\n`);
     return 0;
   }
 
@@ -61,8 +112,10 @@ export async function runCli(args: readonly string[], io: CliIo): Promise<number
       io.stderr("Error: `intentbox hash <policy.json>` requires a file path.\n");
       return 1;
     }
-    const raw = await io.readFile(file);
-    const ast = fromAST(JSON.parse(raw));
+    const ast = await loadValidatedAST(io, file, "hash");
+    if (ast === null) {
+      return 1;
+    }
     io.stdout(`${hashAST(ast)}\n`);
     return 0;
   }
@@ -135,8 +188,14 @@ export async function runCli(args: readonly string[], io: CliIo): Promise<number
     const jsonMode = flags.has("--json");
     const failOnWiden = flags.has("--fail-on-widen");
 
-    const beforeAst = fromAST(JSON.parse(await io.readFile(beforeFile)));
-    const afterAst = fromAST(JSON.parse(await io.readFile(afterFile)));
+    const beforeAst = await loadValidatedAST(io, beforeFile, "diff");
+    if (beforeAst === null) {
+      return 1;
+    }
+    const afterAst = await loadValidatedAST(io, afterFile, "diff");
+    if (afterAst === null) {
+      return 1;
+    }
     const diff = diffBoxes(beforeAst, afterAst);
 
     if (jsonMode) {

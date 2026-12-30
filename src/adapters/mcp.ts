@@ -144,6 +144,34 @@ export function wrapMcpClient<C extends McpClientLike>(
                 decision.scope ?? "once",
               );
               options.onAudit?.(overrideEv);
+
+              // Re-evaluate deterministically so any OTHER matching rule still fires
+              // after the override (without double-committing call-count/audit state).
+              const reEval = gate.reEvaluateDeterministic(
+                { toolName, toolTags, args },
+                { excludeRuleIds: [conflict.intentId] },
+              );
+              if (reEval !== null) {
+                if (reEval.decision === "abort") {
+                  throw new IntentAbortError(reEval.conflict);
+                }
+                if (reEval.decision === "deadlock") {
+                  throw new IntentDeadlockError(reEval.conflict);
+                }
+                if (reEval.decision === "escalate") {
+                  return reboundToMcpResult(
+                    reEval.conflict,
+                    0,
+                    "Second rule matched after override.",
+                  );
+                }
+                // decision === "rebound"
+                return reboundToMcpResult(
+                  reEval.conflict,
+                  reEval.remainingAttempts ?? 0,
+                  "Second rule matched after override.",
+                );
+              }
               const output = await target.callTool(params, ...rest);
               gate.ingestToolOutput(toolName, toolTags, output);
               return output;
@@ -245,6 +273,31 @@ export function wrapMcpToolHandler<
           decision.scope ?? "once",
         );
         options.onAudit?.(overrideEv);
+
+        // Re-evaluate deterministically so any OTHER matching rule still fires
+        // after the override (without double-committing call-count/audit state).
+        const reEval = gate.reEvaluateDeterministic({ toolName, toolTags, args });
+        if (reEval !== null) {
+          if (reEval.decision === "abort") {
+            throw new IntentAbortError(reEval.conflict);
+          }
+          if (reEval.decision === "deadlock") {
+            throw new IntentDeadlockError(reEval.conflict);
+          }
+          if (reEval.decision === "escalate") {
+            return reboundToMcpResult(
+              reEval.conflict,
+              0,
+              "Second rule matched after override.",
+            );
+          }
+          // decision === "rebound"
+          return reboundToMcpResult(
+            reEval.conflict,
+            reEval.remainingAttempts ?? 0,
+            "Second rule matched after override.",
+          );
+        }
         const output = await handler(request, extra);
         gate.ingestToolOutput(toolName, toolTags, output);
         return output;

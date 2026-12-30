@@ -10,6 +10,13 @@ export interface EvalContext {
   readonly args: unknown;
   readonly context?: Readonly<Record<string, unknown>>;
   readonly taintedLabels?: ReadonlySet<string>;
+  /**
+   * Optional scoped value-taint check: given a taint label and a candidate value,
+   * returns whether the value contains tainted data (fingerprint match). Used by
+   * the `tainted` predicate when a `path` is present, so it checks the actual
+   * value rather than mere path presence.
+   */
+  readonly taintCheck?: (label: string, value: unknown) => boolean;
 }
 
 export type OpaquePredicateFn = (ctx: EvalContext) => boolean;

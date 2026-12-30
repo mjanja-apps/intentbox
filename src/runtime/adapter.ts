@@ -141,6 +141,60 @@ export function wrapTools<T extends ToolMap>(
             decision.scope ?? "once",
           );
           options.onAudit?.(overrideEvent);
+
+          // Re-evaluate deterministically so any OTHER matching rule still fires after
+          // the override (excluding the just-overridden rule, without double-committing).
+          const reEval = gate.reEvaluateDeterministic(
+            { toolName, toolTags, args: firstArg },
+            { excludeRuleIds: [conflict.intentId] },
+          );
+          if (reEval !== null) {
+            if (reEval.decision === "abort") {
+              throw new IntentAbortError(reEval.conflict);
+            }
+            if (reEval.decision === "deadlock") {
+              throw new IntentDeadlockError(reEval.conflict);
+            }
+            if (reEval.decision === "escalate") {
+              if (options.onEscalate) {
+                const decision2 = await options.onEscalate(
+                  reEval.conflict,
+                  await gate.createEscalationToken(reEval.conflict, {
+                    ...(options.checkpointSecret !== undefined
+                      ? { secret: options.checkpointSecret }
+                      : {}),
+                  }),
+                );
+                if (decision2.approved) {
+                  const overrideEvent2 = gate.recordOverride(
+                    { toolName, toolTags, args: firstArg },
+                    reEval.conflict.intentId,
+                    decision2.note,
+                    decision2.scope ?? "once",
+                  );
+                  options.onAudit?.(overrideEvent2);
+                  const output = await invoke(firstArg, ...rest);
+                  gate.ingestToolOutput(toolName, toolTags, output);
+                  return output;
+                }
+              }
+              return options.formatRebound
+                ? options.formatRebound(reEval.conflict, 0)
+                : formatDefaultRebound(
+                    reEval.conflict,
+                    0,
+                    "Second rule matched after override.",
+                  );
+            }
+            // decision === "rebound"
+            return options.formatRebound
+              ? options.formatRebound(reEval.conflict, reEval.remainingAttempts ?? 0)
+              : formatDefaultRebound(
+                  reEval.conflict,
+                  reEval.remainingAttempts ?? 0,
+                  "Second rule matched after override.",
+                );
+          }
           const output = await invoke(firstArg, ...rest);
           gate.ingestToolOutput(toolName, toolTags, output);
           return output;

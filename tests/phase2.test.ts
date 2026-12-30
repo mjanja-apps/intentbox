@@ -4,6 +4,7 @@ import {
   createIntentBox,
   IntentAbortError,
   IntentCheckpointError,
+  IntentGate,
   IntentSession,
   p,
   verify,
@@ -246,5 +247,45 @@ describe("Phase 2: Positive Bounds, Windowed NFA, Dual-Layer Taint & Signed Chec
       { gate: resumed.gate },
     );
     expect(await worker2.tools.stripe_refund({ amount: 150 })).toEqual({ refunded: 150 });
+  });
+
+  it("enforces a second matching rule after an escalation override", async () => {
+    const box = createIntentBox("two-rules")
+      .forbid("esc-any-refund", {
+        tool: "stripe_refund",
+        resolution: "escalate",
+      })
+      .forbid("rebound-over-75", {
+        tool: "stripe_refund",
+        where: p.gt("args.amount", 75),
+        resolution: "rebound",
+      });
+
+    let approveFirst = true;
+    const { tools, gate } = wrapTools(
+      box,
+      {
+        stripe_refund: async ({ amount }: { amount: number }) => ({ ok: true, amount }),
+      },
+      {
+        onEscalate: async () =>
+          approveFirst ? { approved: true } : { approved: false },
+      },
+    );
+
+    // amount 80: rule "esc-any-refund" (escalate) wins on first pass, is approved,
+    // then re-eval finds "rebound-over-75" (amount > 75) still matching -> rebound.
+    const result = (await tools.stripe_refund({ amount: 80 })) as unknown as {
+      __intentbox_blocked: boolean;
+      reason: string;
+    };
+    expect(result.__intentbox_blocked).toBe(true);
+    expect(result.reason).toContain("Second rule matched after override.");
+
+    // Audit captured: escalate (rule A), override (approved), rebound (rule B).
+    const decisions = gate.getAuditLog().map((e) => e.decision);
+    expect(decisions).toContain("escalate");
+    expect(decisions).toContain("override");
+    expect(decisions).toContain("rebound");
   });
 });

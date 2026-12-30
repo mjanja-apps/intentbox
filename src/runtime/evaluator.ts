@@ -11,6 +11,27 @@ export const FORBIDDEN_PATH_SEGMENTS = new Set(["__proto__", "prototype", "const
 /** Maximum input string length scanned during regex evaluation to mitigate ReDoS. */
 export const MAX_REGEX_INPUT_LENGTH = 8_192;
 
+/** Bounded cache of compiled RegExp objects to avoid recompilation on every call. */
+const REGEX_CACHE = new Map<string, RegExp>();
+const REGEX_CACHE_CAP = 256;
+
+function getCachedRegExp(pattern: string, flags?: string): RegExp {
+  const key = `${flags ?? ""}\0${pattern}`;
+  let re = REGEX_CACHE.get(key);
+  if (re !== undefined) {
+    return re;
+  }
+  re = new RegExp(pattern, flags);
+  if (REGEX_CACHE.size >= REGEX_CACHE_CAP) {
+    const firstKey = REGEX_CACHE.keys().next().value;
+    if (firstKey !== undefined) {
+      REGEX_CACHE.delete(firstKey);
+    }
+  }
+  REGEX_CACHE.set(key, re);
+  return re;
+}
+
 /**
  * Validates a dot-separated path at build time or runtime, rejecting empty segments
  * and prototype-pollution vectors (__proto__, prototype, constructor).
@@ -215,7 +236,7 @@ export function evalPredicate(
       }
       const bounded =
         actual.length > MAX_REGEX_INPUT_LENGTH ? actual.slice(0, MAX_REGEX_INPUT_LENGTH) : actual;
-      const re = new RegExp(ast.pattern, ast.flags);
+      const re = getCachedRegExp(ast.pattern, ast.flags);
       return re.test(bounded);
     }
 
@@ -226,7 +247,14 @@ export function evalPredicate(
       if (ast.path === undefined) {
         return true;
       }
-      return resolveDotPath(ctx, ast.path) !== undefined;
+      const value = resolveDotPath(ctx, ast.path);
+      if (value === undefined) {
+        return false;
+      }
+      if (ctx.taintCheck !== undefined) {
+        return ctx.taintCheck(ast.label, value);
+      }
+      return true;
     }
 
     case "and":

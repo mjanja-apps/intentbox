@@ -4,6 +4,7 @@ import type {
   IntentConflict,
 } from "../ast/types.js";
 import { IntentCheckpointError } from "../ast/types.js";
+export { IntentCheckpointError };
 import { canonicalStringify, deepFreeze, fnv1a64, fromAST } from "../ast/canonical.js";
 import type { SerializedTaintState } from "./taint.js";
 import type { SerializedTrajectoryState } from "./trajectory.js";
@@ -43,6 +44,13 @@ export interface CreateCheckpointOptions {
   readonly secret?: string;
   /** Optional expiration window (in ms) for the escalation token. */
   readonly ttlMs?: number;
+  /**
+   * Explicitly allow minting an unsigned (fnv1a64) token when the taint state
+   * contains sensitive values. Without this, `createEscalationToken()` throws if
+   * sensitive taint values are present and no `secret` is configured, to avoid
+   * leaking plaintext secrets in an unsigned token payload.
+   */
+  readonly allowUnsignedWithSecrets?: boolean;
 }
 
 function bytesToHex(bytes: Uint8Array): string {

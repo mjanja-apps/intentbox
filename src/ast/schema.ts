@@ -1,5 +1,7 @@
 import type { IntentBoxAST, PredicateAST } from "./types.js";
 import { deepFreeze } from "./canonical.js";
+import { FORBIDDEN_PATH_SEGMENTS, validateDotPath } from "../runtime/evaluator.js";
+import { hasNestedQuantifiers } from "../runtime/regex-safety.js";
 
 /**
  * Formal Draft 2020-12 JSON Schema for IntentBoxAST v0.1 / v1.0 cross-language portability.
@@ -238,9 +240,181 @@ function isScalar(v: unknown): boolean {
   );
 }
 
-function validatePredicateSchema(pred: unknown, path: string, errs: string[]): void {
+const ROOT_ALLOWED_KEYS = new Set([
+  "version",
+  "id",
+  "parentIds",
+  "allowedTools",
+  "positives",
+  "negatives",
+  "tripwires",
+  "caps",
+  "preferences",
+]);
+
+const POSITIVE_ALLOWED_KEYS = new Set(["id", "goal", "requiredTools", "requiredWhere"]);
+const NEGATIVE_ALLOWED_KEYS = new Set([
+  "id",
+  "kind",
+  "reason",
+  "toolPattern",
+  "toolTags",
+  "where",
+  "sequence",
+  "withinSteps",
+  "correlatePath",
+  "sourceTag",
+  "sinkTag",
+  "dataflowMode",
+  "statement",
+  "appliesTo",
+  "resolution",
+  "maxRebounds",
+]);
+const TRIPWIRE_ALLOWED_KEYS = new Set(["id", "when", "narrow"]);
+const NARROW_ALLOWED_KEYS = new Set(["allowedTools", "negatives", "caps"]);
+const CAPS_ALLOWED_KEYS = new Set(["maxToolCalls", "maxCostUsd", "ttlMs", "blockedWindows"]);
+const BLOCKED_WINDOW_ALLOWED_KEYS = new Set(["range", "timezone"]);
+const PREFERENCE_ALLOWED_KEYS = new Set(["id", "kind", "statement", "weight"]);
+
+const BLOCKED_WINDOW_RANGE_RE = /^\d{2}:\d{2}-\d{2}:\d{2}$/;
+
+function rejectUnexpectedKeys(
+  obj: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  path: string,
+  errors: string[],
+): void {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      errors.push(`${path}: unexpected key "${key}".`);
+    }
+  }
+}
+
+function isFiniteNumber(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+function validateBlockedWindow(
+  win: unknown,
+  path: string,
+  errors: string[],
+): void {
+  if (!isPlainObj(win)) {
+    errors.push(`${path}: must be an object.`);
+    return;
+  }
+  rejectUnexpectedKeys(win, BLOCKED_WINDOW_ALLOWED_KEYS, path, errors);
+  if (typeof win["range"] !== "string" || !BLOCKED_WINDOW_RANGE_RE.test(win["range"])) {
+    errors.push(
+      `${path}.range: must be a 24-hour "HH:MM-HH:MM" string with distinct endpoints.`,
+    );
+  } else {
+    const m = win["range"].match(/^(\d{2}):(\d{2})-(\d{2}):(\d{2})$/);
+    if (m) {
+      const h1 = Number(m[1]!);
+      const min1 = Number(m[2]!);
+      const h2 = Number(m[3]!);
+      const min2 = Number(m[4]!);
+      if (h1 > 23 || min1 > 59 || h2 > 23 || min2 > 59 || (h1 === h2 && min1 === min2)) {
+        errors.push(
+          `${path}.range: must have valid 24-hour endpoints (HH 0-23, MM 0-59) and be distinct.`,
+        );
+      }
+    }
+  }
+  if (typeof win["timezone"] !== "string" || win["timezone"].length === 0) {
+    errors.push(`${path}.timezone: must be a non-empty IANA timezone string.`);
+  } else {
+    try {
+      new Intl.DateTimeFormat(undefined, { timeZone: win["timezone"] });
+    } catch {
+      errors.push(`${path}.timezone: invalid IANA timezone "${win["timezone"]}".`);
+    }
+  }
+}
+
+function validateCaps(caps: unknown, path: string, errors: string[]): void {
+  if (!isPlainObj(caps)) {
+    errors.push(`${path}: must be an object.`);
+    return;
+  }
+  rejectUnexpectedKeys(caps, CAPS_ALLOWED_KEYS, path, errors);
+  if (caps["maxToolCalls"] !== undefined) {
+    if (!isFiniteNumber(caps["maxToolCalls"]) || caps["maxToolCalls"] < 0) {
+      errors.push(
+        `${path}.maxToolCalls: must be a non-negative finite number.`,
+      );
+    }
+  }
+  if (caps["maxCostUsd"] !== undefined) {
+    if (!isFiniteNumber(caps["maxCostUsd"]) || caps["maxCostUsd"] < 0) {
+      errors.push(`${path}.maxCostUsd: must be >= 0.`);
+    }
+  }
+  if (caps["ttlMs"] !== undefined) {
+    if (!isFiniteNumber(caps["ttlMs"]) || caps["ttlMs"] <= 0) {
+      errors.push(`${path}.ttlMs: must be a positive finite duration.`);
+    }
+  }
+  if (caps["blockedWindows"] !== undefined) {
+    if (!Array.isArray(caps["blockedWindows"])) {
+      errors.push(`${path}.blockedWindows: must be an array.`);
+    } else {
+      caps["blockedWindows"].forEach((win, idx) => {
+        validateBlockedWindow(win, `${path}.blockedWindows[${idx}]`, errors);
+      });
+    }
+  }
+}
+
+function validateDotPathSafe(pathValue: string, path: string, errors: string[]): void {
+  try {
+    validateDotPath(pathValue);
+  } catch {
+    errors.push(`${path}: unsafe or malformed dot path "${pathValue}".`);
+  }
+}
+
+function validatePreference(
+  pref: unknown,
+  path: string,
+  errors: string[],
+): void {
+  if (!isPlainObj(pref)) {
+    errors.push(`${path}: must be an object.`);
+    return;
+  }
+  rejectUnexpectedKeys(pref, PREFERENCE_ALLOWED_KEYS, path, errors);
+  if (typeof pref["id"] !== "string" || pref["id"].length === 0) {
+    errors.push(`${path}.id: must be a non-empty string.`);
+  }
+  if (
+    pref["kind"] !== undefined &&
+    !["prefer", "avoid"].includes(String(pref["kind"]))
+  ) {
+    errors.push(`${path}.kind: must be "prefer" or "avoid".`);
+  }
+  if (typeof pref["statement"] !== "string" || pref["statement"].length === 0) {
+    errors.push(`${path}.statement: must be a non-empty string.`);
+  }
+  if (!isFiniteNumber(pref["weight"])) {
+    errors.push(`${path}.weight: must be a finite number.`);
+  }
+}
+
+/**
+ * Validates a PredicateAST node, including dot-path safety (rejecting empty segments
+ * and prototype-pollution vectors) and RegExp syntax for `regex` operators.
+ */
+function validatePredicateSchema(
+  pred: unknown,
+  path: string,
+  errors: string[],
+): void {
   if (!isPlainObj(pred) || typeof pred["op"] !== "string") {
-    errs.push(`${path}: expected PredicateAST object with string 'op'.`);
+    errors.push(`${path}: expected PredicateAST object with string 'op'.`);
     return;
   }
   const op = pred["op"];
@@ -250,65 +424,277 @@ function validatePredicateSchema(pred: unknown, path: string, errs: string[]): v
     case "gt":
     case "gte":
     case "lt":
-    case "lte":
+    case "lte": {
       if (typeof pred["path"] !== "string" || pred["path"].length === 0) {
-        errs.push(`${path}.path: must be a non-empty string.`);
+        errors.push(`${path}.path: must be a non-empty string.`);
+      } else {
+        validateDotPathSafe(pred["path"], `${path}.path`, errors);
       }
       if (!isScalar(pred["value"])) {
-        errs.push(`${path}.value: must be a finite number, string, or boolean.`);
+        errors.push(`${path}.value: must be a finite number, string, or boolean.`);
       }
+      rejectUnexpectedKeys(pred, new Set(["op", "path", "value"]), path, errors);
       break;
+    }
     case "in":
-    case "notIn":
+    case "notIn": {
       if (typeof pred["path"] !== "string" || pred["path"].length === 0) {
-        errs.push(`${path}.path: must be a non-empty string.`);
+        errors.push(`${path}.path: must be a non-empty string.`);
+      } else {
+        validateDotPathSafe(pred["path"], `${path}.path`, errors);
       }
       if (!Array.isArray(pred["values"]) || !pred["values"].every(isScalar)) {
-        errs.push(`${path}.values: must be an array of scalars.`);
+        errors.push(`${path}.values: must be an array of scalars.`);
       }
+      rejectUnexpectedKeys(pred, new Set(["op", "path", "values"]), path, errors);
       break;
-    case "regex":
+    }
+    case "regex": {
       if (typeof pred["path"] !== "string" || pred["path"].length === 0) {
-        errs.push(`${path}.path: must be a non-empty string.`);
+        errors.push(`${path}.path: must be a non-empty string.`);
+      } else {
+        validateDotPathSafe(pred["path"], `${path}.path`, errors);
       }
       if (typeof pred["pattern"] !== "string" || pred["pattern"].length === 0) {
-        errs.push(`${path}.pattern: must be a non-empty string.`);
+        errors.push(`${path}.pattern: must be a non-empty string.`);
+      } else {
+        try {
+          new RegExp(pred["pattern"], typeof pred["flags"] === "string" ? pred["flags"] : undefined);
+        } catch (err) {
+          errors.push(
+            `${path}.pattern: invalid regular expression "${
+              pred["pattern"]
+            }": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        if (hasNestedQuantifiers(pred["pattern"])) {
+          errors.push(
+            `${path}.pattern: regex "${pred["pattern"]}" contains repeating quantifier patterns vulnerable to ReDoS.`,
+          );
+        }
       }
       if (pred["flags"] !== undefined && typeof pred["flags"] !== "string") {
-        errs.push(`${path}.flags: must be a string when present.`);
+        errors.push(`${path}.flags: must be a string when present.`);
       }
+      rejectUnexpectedKeys(
+        pred,
+        new Set(["op", "path", "pattern", "flags"]),
+        path,
+        errors,
+      );
       break;
-    case "tainted":
+    }
+    case "tainted": {
       if (typeof pred["label"] !== "string" || pred["label"].length === 0) {
-        errs.push(`${path}.label: must be a non-empty string.`);
+        errors.push(`${path}.label: must be a non-empty string.`);
       }
       if (
         pred["path"] !== undefined &&
         (typeof pred["path"] !== "string" || pred["path"].length === 0)
       ) {
-        errs.push(`${path}.path: must be a non-empty string when present.`);
+        errors.push(`${path}.path: must be a non-empty string when present.`);
+      } else if (typeof pred["path"] === "string") {
+        validateDotPathSafe(pred["path"], `${path}.path`, errors);
       }
+      rejectUnexpectedKeys(pred, new Set(["op", "label", "path"]), path, errors);
       break;
+    }
     case "and":
-    case "or":
+    case "or": {
       if (!Array.isArray(pred["clauses"])) {
-        errs.push(`${path}.clauses: must be an array of PredicateAST nodes.`);
+        errors.push(`${path}.clauses: must be an array of PredicateAST nodes.`);
       } else {
         pred["clauses"].forEach((c, idx) =>
-          validatePredicateSchema(c, `${path}.clauses[${idx}]`, errs),
+          validatePredicateSchema(c, `${path}.clauses[${idx}]`, errors),
         );
       }
+      rejectUnexpectedKeys(pred, new Set(["op", "clauses"]), path, errors);
       break;
-    case "not":
-      validatePredicateSchema(pred["clause"], `${path}.clause`, errs);
+    }
+    case "not": {
+      validatePredicateSchema(pred["clause"], `${path}.clause`, errors);
+      rejectUnexpectedKeys(pred, new Set(["op", "clause"]), path, errors);
       break;
-    case "opaque":
+    }
+    case "opaque": {
       if (typeof pred["id"] !== "string" || pred["id"].length === 0) {
-        errs.push(`${path}.id: must be a non-empty string.`);
+        errors.push(`${path}.id: must be a non-empty string.`);
       }
+      if (pred["description"] !== undefined && typeof pred["description"] !== "string") {
+        errors.push(`${path}.description: must be a string when present.`);
+      }
+      rejectUnexpectedKeys(pred, new Set(["op", "id", "description"]), path, errors);
       break;
+    }
     default:
-      errs.push(`${path}.op: unsupported PredicateAST operator "${op}".`);
+      errors.push(`${path}.op: unsupported PredicateAST operator "${op}".`);
+  }
+}
+
+function validateNegativeNode(
+  neg: unknown,
+  path: string,
+  errors: string[],
+): void {
+  if (!isPlainObj(neg)) {
+    errors.push(`${path}: must be an object.`);
+    return;
+  }
+  rejectUnexpectedKeys(neg, NEGATIVE_ALLOWED_KEYS, path, errors);
+  if (typeof neg["id"] !== "string" || neg["id"].length === 0) {
+    errors.push(`${path}.id: must be a non-empty string.`);
+  }
+  if (
+    !["action", "sequence", "dataflow", "semantic"].includes(String(neg["kind"]))
+  ) {
+    errors.push(`${path}.kind: invalid kind ${JSON.stringify(neg["kind"])}.`);
+  }
+  if (
+    !["abort", "escalate", "rebound"].includes(String(neg["resolution"]))
+  ) {
+    errors.push(
+      `${path}.resolution: invalid resolution ${JSON.stringify(neg["resolution"])}.`,
+    );
+  }
+  if (neg["where"] !== undefined) {
+    validatePredicateSchema(neg["where"], `${path}.where`, errors);
+  }
+  if (neg["sequence"] !== undefined) {
+    if (!Array.isArray(neg["sequence"])) {
+      errors.push(`${path}.sequence: must be an array.`);
+    } else if (neg["sequence"].length === 0) {
+      errors.push(`${path}.sequence: must be a non-empty array.`);
+    } else {
+      neg["sequence"].forEach((step, sIdx) => {
+        if (typeof step !== "string" || step.length === 0) {
+          errors.push(`${path}.sequence[${sIdx}]: must be a non-empty string.`);
+        }
+      });
+    }
+  }
+  if (neg["withinSteps"] !== undefined) {
+    if (
+      !isFiniteNumber(neg["withinSteps"]) ||
+      !Number.isInteger(neg["withinSteps"]) ||
+      neg["withinSteps"] < 1
+    ) {
+      errors.push(`${path}.withinSteps: must be an integer >= 1.`);
+    }
+  }
+  if (neg["maxRebounds"] !== undefined) {
+    if (
+      !isFiniteNumber(neg["maxRebounds"]) ||
+      !Number.isInteger(neg["maxRebounds"]) ||
+      neg["maxRebounds"] < 0
+    ) {
+      errors.push(`${path}.maxRebounds: must be an integer >= 0.`);
+    }
+  }
+  if (
+    neg["dataflowMode"] !== undefined &&
+    !["strict", "value"].includes(String(neg["dataflowMode"]))
+  ) {
+    errors.push(`${path}.dataflowMode: must be "strict" or "value".`);
+  }
+  if (neg["correlatePath"] !== undefined) {
+    if (typeof neg["correlatePath"] !== "string" || neg["correlatePath"].length === 0) {
+      errors.push(`${path}.correlatePath: must be a non-empty string.`);
+    } else {
+      try {
+        validateDotPath(neg["correlatePath"]);
+      } catch {
+        errors.push(`${path}.correlatePath: unsafe or malformed dot path.`);
+      }
+    }
+  }
+  if (neg["toolTags"] !== undefined) {
+    if (!Array.isArray(neg["toolTags"])) {
+      errors.push(`${path}.toolTags: must be an array.`);
+    } else {
+      neg["toolTags"].forEach((t, tIdx) => {
+        if (typeof t !== "string" || t.length === 0) {
+          errors.push(`${path}.toolTags[${tIdx}]: must be a non-empty string.`);
+        }
+      });
+    }
+  }
+  if (neg["appliesTo"] !== undefined) {
+    if (!Array.isArray(neg["appliesTo"])) {
+      errors.push(`${path}.appliesTo: must be an array.`);
+    } else {
+      neg["appliesTo"].forEach((t, tIdx) => {
+        if (typeof t !== "string" || t.length === 0) {
+          errors.push(`${path}.appliesTo[${tIdx}]: must be a non-empty string.`);
+        }
+      });
+    }
+  }
+  if (neg["toolPattern"] !== undefined) {
+    if (typeof neg["toolPattern"] !== "string" || neg["toolPattern"].length === 0) {
+      errors.push(`${path}.toolPattern: must be a non-empty string.`);
+    }
+  }
+  if (neg["sourceTag"] !== undefined) {
+    if (typeof neg["sourceTag"] !== "string" || neg["sourceTag"].length === 0) {
+      errors.push(`${path}.sourceTag: must be a non-empty string.`);
+    }
+  }
+  if (neg["sinkTag"] !== undefined) {
+    if (typeof neg["sinkTag"] !== "string" || neg["sinkTag"].length === 0) {
+      errors.push(`${path}.sinkTag: must be a non-empty string.`);
+    }
+  }
+  if (neg["reason"] !== undefined && typeof neg["reason"] !== "string") {
+    errors.push(`${path}.reason: must be a string.`);
+  }
+  if (neg["statement"] !== undefined && typeof neg["statement"] !== "string") {
+    errors.push(`${path}.statement: must be a string.`);
+  }
+}
+
+function validateTripwire(
+  tw: unknown,
+  path: string,
+  errors: string[],
+): void {
+  if (!isPlainObj(tw)) {
+    errors.push(`${path}: must be an object.`);
+    return;
+  }
+  rejectUnexpectedKeys(tw, TRIPWIRE_ALLOWED_KEYS, path, errors);
+  if (typeof tw["id"] !== "string" || tw["id"].length === 0) {
+    errors.push(`${path}.id: must be a non-empty string.`);
+  }
+  if (tw["when"] !== undefined) {
+    validatePredicateSchema(tw["when"], `${path}.when`, errors);
+  }
+  if (!isPlainObj(tw["narrow"])) {
+    errors.push(`${path}.narrow: must be an object.`);
+    return;
+  }
+  rejectUnexpectedKeys(tw["narrow"], NARROW_ALLOWED_KEYS, `${path}.narrow`, errors);
+  if (tw["narrow"]["allowedTools"] !== undefined) {
+    if (!Array.isArray(tw["narrow"]["allowedTools"])) {
+      errors.push(`${path}.narrow.allowedTools: must be an array.`);
+    } else {
+      tw["narrow"]["allowedTools"].forEach((t, idx) => {
+        if (typeof t !== "string" || t.length === 0) {
+          errors.push(`${path}.narrow.allowedTools[${idx}]: must be a non-empty string.`);
+        }
+      });
+    }
+  }
+  if (tw["narrow"]["negatives"] !== undefined) {
+    if (!Array.isArray(tw["narrow"]["negatives"])) {
+      errors.push(`${path}.narrow.negatives: must be an array.`);
+    } else {
+      tw["narrow"]["negatives"].forEach((neg, idx) => {
+        validateNegativeNode(neg, `${path}.narrow.negatives[${idx}]`, errors);
+      });
+    }
+  }
+  if (tw["narrow"]["caps"] !== undefined) {
+    validateCaps(tw["narrow"]["caps"], `${path}.narrow.caps`, errors);
   }
 }
 
@@ -321,6 +707,8 @@ export function validateASTSchema(input: unknown): SchemaValidationResult {
   if (!isPlainObj(input)) {
     return deepFreeze({ valid: false, errors: ["Root value must be a JSON object."] });
   }
+
+  rejectUnexpectedKeys(input, ROOT_ALLOWED_KEYS, "root", errors);
 
   if (input["version"] !== "0.1") {
     errors.push(`version: expected "0.1", got ${JSON.stringify(input["version"])}.`);
@@ -346,24 +734,37 @@ export function validateASTSchema(input: unknown): SchemaValidationResult {
     errors.push("positives: must be an array.");
   } else {
     input["positives"].forEach((pos, idx) => {
+      const p = `positives[${idx}]`;
       if (!isPlainObj(pos)) {
-        errors.push(`positives[${idx}]: must be an object.`);
+        errors.push(`${p}: must be an object.`);
         return;
       }
+      rejectUnexpectedKeys(pos, POSITIVE_ALLOWED_KEYS, p, errors);
       if (typeof pos["id"] !== "string" || pos["id"].length === 0) {
-        errors.push(`positives[${idx}].id: must be a non-empty string.`);
+        errors.push(`${p}.id: must be a non-empty string.`);
       }
       if (typeof pos["goal"] !== "string" || pos["goal"].length === 0) {
-        errors.push(`positives[${idx}].goal: must be a non-empty string.`);
+        errors.push(`${p}.goal: must be a non-empty string.`);
+      }
+      if (pos["requiredTools"] !== undefined) {
+        if (!Array.isArray(pos["requiredTools"])) {
+          errors.push(`${p}.requiredTools: must be an array.`);
+        } else {
+          pos["requiredTools"].forEach((t, tIdx) => {
+            if (typeof t !== "string" || t.length === 0) {
+              errors.push(`${p}.requiredTools[${tIdx}]: must be a non-empty string.`);
+            }
+          });
+        }
       }
       if (pos["requiredWhere"] !== undefined) {
         if (!isPlainObj(pos["requiredWhere"])) {
-          errors.push(`positives[${idx}].requiredWhere: must be an object map.`);
+          errors.push(`${p}.requiredWhere: must be an object map.`);
         } else {
           for (const [toolKey, pred] of Object.entries(pos["requiredWhere"])) {
             validatePredicateSchema(
               pred as PredicateAST,
-              `positives[${idx}].requiredWhere.${toolKey}`,
+              `${p}.requiredWhere.${toolKey}`,
               errors,
             );
           }
@@ -376,24 +777,7 @@ export function validateASTSchema(input: unknown): SchemaValidationResult {
     errors.push("negatives: must be an array.");
   } else {
     input["negatives"].forEach((neg, idx) => {
-      if (!isPlainObj(neg)) {
-        errors.push(`negatives[${idx}]: must be an object.`);
-        return;
-      }
-      if (typeof neg["id"] !== "string" || neg["id"].length === 0) {
-        errors.push(`negatives[${idx}].id: must be a non-empty string.`);
-      }
-      if (!["action", "sequence", "dataflow", "semantic"].includes(String(neg["kind"]))) {
-        errors.push(`negatives[${idx}].kind: invalid kind ${JSON.stringify(neg["kind"])}.`);
-      }
-      if (!["abort", "escalate", "rebound"].includes(String(neg["resolution"]))) {
-        errors.push(
-          `negatives[${idx}].resolution: invalid resolution ${JSON.stringify(neg["resolution"])}.`,
-        );
-      }
-      if (neg["where"] !== undefined) {
-        validatePredicateSchema(neg["where"], `negatives[${idx}].where`, errors);
-      }
+      validateNegativeNode(neg, `negatives[${idx}]`, errors);
     });
   }
 
@@ -401,26 +785,22 @@ export function validateASTSchema(input: unknown): SchemaValidationResult {
     errors.push("tripwires: must be an array.");
   } else {
     input["tripwires"].forEach((tw, idx) => {
-      if (!isPlainObj(tw)) {
-        errors.push(`tripwires[${idx}]: must be an object.`);
-        return;
-      }
-      if (typeof tw["id"] !== "string" || tw["id"].length === 0) {
-        errors.push(`tripwires[${idx}].id: must be a non-empty string.`);
-      }
-      validatePredicateSchema(tw["when"], `tripwires[${idx}].when`, errors);
-      if (!isPlainObj(tw["narrow"])) {
-        errors.push(`tripwires[${idx}].narrow: must be an object.`);
-      }
+      validateTripwire(tw, `tripwires[${idx}]`, errors);
     });
   }
 
-  if (!isPlainObj(input["caps"])) {
-    errors.push("caps: must be an object.");
+  if (input["caps"] === undefined) {
+    errors.push("caps: is required.");
+  } else {
+    validateCaps(input["caps"], "caps", errors);
   }
 
   if (!Array.isArray(input["preferences"])) {
     errors.push("preferences: must be an array.");
+  } else {
+    input["preferences"].forEach((pref, idx) => {
+      validatePreference(pref, `preferences[${idx}]`, errors);
+    });
   }
 
   return deepFreeze({

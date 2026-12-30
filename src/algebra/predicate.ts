@@ -6,6 +6,7 @@ import type {
 import { OPAQUE_FN_SYMBOL } from "../ast/types.js";
 import { deepFreeze } from "../ast/canonical.js";
 import { validateDotPath } from "../runtime/evaluator.js";
+import { hasNestedQuantifiers } from "../runtime/regex-safety.js";
 
 /**
  * Walks a PredicateAST, collecting any embedded opaque JS closures into `targetMap`
@@ -100,6 +101,11 @@ export const p = Object.freeze({
     }
     // Validate RegExp syntax eagerly at build time
     new RegExp(pattern, flags);
+    if (hasNestedQuantifiers(pattern)) {
+      throw new TypeError(
+        `Regex predicate pattern "${pattern}" contains repeating quantifier patterns vulnerable to ReDoS.`,
+      );
+    }
     return deepFreeze({
       op: "regex",
       path,

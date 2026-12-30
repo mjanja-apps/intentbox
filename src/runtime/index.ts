@@ -56,6 +56,7 @@ export {
   resolveDotPath,
   validateDotPath,
 } from "./evaluator.js";
+export { hasNestedQuantifiers } from "./regex-safety.js";
 
 export {
   signEscalationSnapshot,

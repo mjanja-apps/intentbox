@@ -182,7 +182,7 @@ export function createOtelAuditSink(options: OtelAuditSinkOptions = {}): OtelAud
             },
             scopeSpans: [
               {
-                scope: { name: "@mjanja/intentbox", version: "0.1.0" },
+                scope: { name: "@mjanja/intentbox", version: "0.2.0" },
                 spans: [...spans],
               },
             ],

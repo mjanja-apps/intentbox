@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createIntentBox, IntentAbortError, p, wrapTools } from "../src/index.js";
+import { createIntentBox, IntentAbortError, IntentGate, p, wrapTools } from "../src/index.js";
 import {
   createCustomSemanticEvaluator,
   createOllamaSemanticEvaluator,
@@ -352,5 +352,135 @@ describe("Phase 3: Lazy Semantic Tier, MCP Proxy, Vercel AI SDK & OpenTelemetry"
     ]);
     expect(batchExfil[0]?.status).toBe("fulfilled");
     expect(batchExfil[1]?.status).toBe("rejected");
+  });
+
+  describe("Semantic timeouts & strict JSON parsing", () => {
+    it("aborts a hanging semantic evaluator via timeoutMs", async () => {
+      let resolved = false;
+      const fetchImpl = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(new Error("Aborted")),
+            { once: true },
+          );
+          setTimeout(() => {
+            resolved = true;
+            reject(new Error("too slow"));
+          }, 200);
+        });
+      }) as typeof fetch;
+
+      const slowEval = createOllamaSemanticEvaluator({
+        model: "llama3.2:1b",
+        timeoutMs: 50,
+        fetchImpl,
+      });
+
+      await expect(
+        slowEval.evaluate({
+          ruleId: "r",
+          statement: "s",
+          toolName: "t",
+          toolTags: [],
+          args: {},
+        }),
+      ).rejects.toThrow();
+      expect(resolved).toBe(false);
+    });
+
+    it("fails closed when `violated` is not a boolean", async () => {
+      const fetchImpl = (async () =>
+        new Response(
+          JSON.stringify({ violated: "yes", confidence: 0.9, explanation: "weird" }),
+          { status: 200 },
+        )) as typeof fetch;
+
+      const eval_ = createOllamaSemanticEvaluator({ model: "m", fetchImpl });
+      const v = await eval_.evaluate({
+        ruleId: "r",
+        statement: "s",
+        toolName: "t",
+        toolTags: [],
+        args: {},
+      });
+      expect(v.violated).toBe(true);
+    });
+
+    it("clamps confidence to [0, 1] and applies threshold after clamping", async () => {
+      const highConf = createOllamaSemanticEvaluator({
+        model: "m",
+        confidenceThreshold: 0.5,
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify({
+              message: { content: '{"violated": true, "confidence": 1.5}' },
+            }),
+            { status: 200 },
+          )) as typeof fetch,
+      });
+      const v = await highConf.evaluate({
+        ruleId: "r",
+        statement: "s",
+        toolName: "t",
+        toolTags: [],
+        args: {},
+      });
+      expect(v.confidence).toBe(1);
+      expect(v.violated).toBe(true);
+
+      const lowConf = createOllamaSemanticEvaluator({
+        model: "m",
+        confidenceThreshold: 0.5,
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify({
+              message: { content: '{"violated": true, "confidence": -0.5}' },
+            }),
+            { status: 200 },
+          )) as typeof fetch,
+      });
+      const v2 = await lowConf.evaluate({
+        ruleId: "r",
+        statement: "s",
+        toolName: "t",
+        toolTags: [],
+        args: {},
+      });
+      expect(v2.confidence).toBe(0);
+      expect(v2.violated).toBe(false);
+    });
+  });
+
+  describe("Tainted predicate with field-level value check", () => {
+    it("aborts when the value at `path` contains tainted data", () => {
+      const makeBox = () =>
+        createIntentBox("taint-path")
+          .forbid("no-tainted-arg", {
+            tool: "http_post",
+            where: { op: "tainted", label: "secrets", path: "args.body" },
+            resolution: "abort",
+          });
+
+      // Blocked case: value at args.body contains the secret.
+      const blockedGate = new IntentGate(makeBox());
+      blockedGate.registerSecret("secrets", "sk_live_pathSecret1234567890");
+      const blocked = blockedGate.evaluate({
+        toolName: "http_post",
+        toolTags: [],
+        args: { body: "payload=sk_live_pathSecret1234567890" },
+      });
+      expect(blocked.decision).toBe("abort");
+
+      // Clean case: fresh gate, value at path is not tainted.
+      const cleanGate = new IntentGate(makeBox());
+      cleanGate.registerSecret("secrets", "sk_live_pathSecret1234567890");
+      const clean = cleanGate.evaluate({
+        toolName: "http_post",
+        toolTags: [],
+        args: { body: "clean data" },
+      });
+      expect(clean.decision).toBe("allow");
+    });
   });
 });
