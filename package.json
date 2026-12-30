@@ -2,7 +2,7 @@
   "name": "@mjanja/intentbox",
   "version": "0.3.0",
   "publishConfig": {
-    "registry": "https://npm.pkg.github.com/mjanja-apps"
+    "access": "public"
   },
   "repository": {
     "type": "git",
