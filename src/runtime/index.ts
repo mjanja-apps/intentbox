@@ -59,6 +59,12 @@ export {
 export { hasNestedQuantifiers } from "./regex-safety.js";
 
 export {
+  createOllamaSemanticEvaluator,
+  createOpenAICompatibleSemanticEvaluator,
+  createCustomSemanticEvaluator,
+} from "./semantic.js";
+
+export {
   signEscalationSnapshot,
   verifyEscalationToken,
   type CreateCheckpointOptions,
