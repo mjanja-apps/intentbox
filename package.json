@@ -1,6 +1,6 @@
 {
   "name": "@mjanja/intentbox",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "publishConfig": {
     "access": "public"
   },
@@ -12,7 +12,7 @@
   "bugs": {
     "url": "https://github.com/mjanja-apps/intentbox/issues"
   },
-  "description": "An Intent Algebra library for AI agents — composable negative intents, monotonic delegation, static verification, dual-layer taint tracking, and MCP/AI-SDK enforcement.",
+  "description": "An Intent Algebra library for AI agents \u2014 composable negative intents, monotonic delegation, static verification, dual-layer taint tracking, and MCP/AI-SDK enforcement.",
   "license": "MIT",
   "type": "module",
   "sideEffects": false,
