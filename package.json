@@ -2,7 +2,7 @@
   "name": "@mjanja/intentbox",
   "version": "0.3.0",
   "publishConfig": {
-    "access": "public"
+    "access": "restricted"
   },
   "repository": {
     "type": "git",
